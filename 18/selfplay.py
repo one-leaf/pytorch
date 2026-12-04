@@ -17,7 +17,7 @@ class PPOSelfPlay():
         self.rollout_max_steps = 500    # 单局最大步数
         self.policy_net = None
 
-    def get_actions_batch(self, agents, prev_actions, greedy_indices=None, temperatures=None):
+    def get_actions_batch(self, agents, h_list, greedy_indices=None, temperatures=None):
         """批量预测多个游戏的动作（一次 forward pass）"""
         if greedy_indices is None:
             greedy_indices = set()
@@ -30,14 +30,16 @@ class PPOSelfPlay():
 
         device = self.policy_net.device
         states = np.array([agents[i].current_state() for i in active_indices])
-        prev_acts = [prev_actions[i] for i in active_indices]
 
         states_tensor = torch.FloatTensor(states).to(device)
-        prev_tensor = torch.LongTensor(prev_acts).to(device)
+        h_in = torch.zeros(len(active_indices), self.policy_net.net.embed_dim, device=device)
+        for j, i in enumerate(active_indices):
+            if h_list[i] is not None:
+                h_in[j] = torch.from_numpy(h_list[i])
 
         self.policy_net.net.eval()
         with torch.no_grad():
-            log_probs_batch, values_batch, _ = self.policy_net.net(states_tensor, prev_tensor)
+            log_probs_batch, values_batch, _, h_next_batch = self.policy_net.net(states_tensor, h_in)
 
         if torch.isnan(log_probs_batch).any():
             log_probs_batch = torch.zeros_like(log_probs_batch)
@@ -90,21 +92,21 @@ class PPOSelfPlay():
             all_availables.append(availables.astype(np.float32))
             all_v_t.append(v_t.cpu().numpy())
 
-        return actions, all_probs, all_log_probs, all_availables, all_v_t
+        return actions, all_probs, all_log_probs, all_availables, all_v_t, h_next_batch.cpu().numpy()
 
     def play_games_parallel(self, n_games=4, pieces_list=None, greedy_indices=None, temperatures=None):
         """同时玩 n_games 局，共享方块序列，批量预测"""
         agents = [Agent(isRandomNextPiece=False, nextPiecesList=pieces_list or []) for _ in range(n_games)]
         trajectories = [[] for _ in range(n_games)]
         step_results = [[] for _ in range(n_games)]
-        prev_actions = [3] * n_games  # KEY_NONE
+        h_list = [None] * n_games  # 每局的循环记忆，初始为空
 
         for _ in range(self.rollout_max_steps):
             if all(a.terminal for a in agents):
                 break
 
-            actions, all_probs, all_log_probs, all_availables, all_v_t = self.get_actions_batch(
-                agents, prev_actions, greedy_indices, temperatures
+            actions, all_probs, all_log_probs, all_availables, all_v_t, all_h_next = self.get_actions_batch(
+                agents, h_list, greedy_indices, temperatures
             )
 
             # 为每个 active 游戏记录轨迹
@@ -119,19 +121,21 @@ class PPOSelfPlay():
                 log_prob = all_log_probs[action_idx]
                 availables = all_availables[action_idx]
                 v_t = all_v_t[action_idx]
+                h_next = all_h_next[action_idx]
                 action_idx += 1
 
+                h_in = h_list[i] if h_list[i] is not None else np.zeros(all_h_next.shape[1], dtype=np.float32)
                 trajectories[i].append({
                     "state": state,
                     "action": action,
-                    "prev_action": prev_actions[i],
+                    "h_in": h_in.copy(),
                     "ref_prob": probs,
                     "log_prob": log_prob,
                     "availables": availables,
                     "v_t": v_t,
                 })
 
-                prev_actions[i] = action
+                h_list[i] = h_next
                 landed, removed = agent.step(action)
                 step_results[i].append((landed, removed))
 
@@ -141,9 +145,8 @@ class PPOSelfPlay():
         """检测模型是否输出 NaN，如有则重新初始化权重"""
         device = policy_net.device
         dummy_state = torch.zeros(1, 2, 20, 10, device=device)
-        dummy_prev = torch.zeros(1, dtype=torch.long, device=device)
         with torch.no_grad():
-            out, _, _ = policy_net.net(dummy_state, dummy_prev)
+            out, _, _, _ = policy_net.net(dummy_state)
         if torch.isnan(out).any():
             print("WARNING: model output contains NaN, reinitializing weights!")
             policy_net.net.init_weights()
@@ -327,7 +330,7 @@ class PPOSelfPlay():
                         "ref_prob": step_data["ref_prob"],
                         "log_prob": step_data["log_prob"],
                         "action": step_data["action"],
-                        "prev_action": step_data["prev_action"],
+                        "h_in": step_data["h_in"],
                         "r_step": r_step,
                         "landed": landed_int,
                         "availables": step_data["availables"],

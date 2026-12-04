@@ -131,10 +131,11 @@ class MoEDecoderLayer(nn.Module):
 
 class GameTransformer(nn.Module):
     """Decoder-only transformer for game action prediction with MoE.
-    Input:  state [B, 2, 20, 10], prev_action [B]
-    Output: log_probs [B, num_actions], value [B, num_quantiles], aux_loss
+    Input:  state [B, 2, 20, 10], h_prev [B, D]（上一步的循环记忆，可省略）
+    Output: log_probs [B, num_actions], value [B, num_quantiles], aux_loss, h_next [B, D]
 
-    Sequence: [prev_action_token, 50 state patches, action_BOS_token]
+    Sequence: [50 state patches, mem_token + h_prev]
+    最后一位的输出同时是动作/价值头的输入和下一步的循环记忆 h
     """
     def __init__(self, embed_dim=32, depth=2, num_heads=4, mlp_ratio=2.0,
                  patch_size=2, num_actions=5, in_channels=2, dropout=0.1,
@@ -146,11 +147,10 @@ class GameTransformer(nn.Module):
 
         self.patch_embed = PatchEmbed(in_channels, embed_dim, patch_size)
         num_patches = (20 // patch_size) * (10 // patch_size)
-        seq_len = 1 + num_patches + 1  # prev_action + patches + action_BOS
+        seq_len = num_patches + 1  # patches + mem_token
 
-        self.prev_action_embed = nn.Embedding(num_actions, embed_dim)
         self.pos_embed = nn.Parameter(torch.zeros(1, seq_len, embed_dim))
-        self.action_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.mem_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         self.pos_drop = nn.Dropout(dropout)
 
         # MoE decoder layers (replaces nn.TransformerDecoder)
@@ -175,7 +175,7 @@ class GameTransformer(nn.Module):
 
     def init_weights(self):
         nn.init.normal_(self.pos_embed, std=0.02)
-        nn.init.normal_(self.action_token, std=0.02)
+        nn.init.normal_(self.mem_token, std=0.02)
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.normal_(m.weight, std=0.02)
@@ -185,14 +185,17 @@ class GameTransformer(nn.Module):
                 nn.init.zeros_(m.bias)
                 nn.init.ones_(m.weight)
 
-    def forward(self, x, prev_action):
+    def forward(self, x, h_prev=None):
         B = x.shape[0]
+        if h_prev is None:
+            h_prev = x.new_zeros(B, self.embed_dim)
+        else:
+            h_prev = h_prev.to(dtype=x.dtype)
 
-        prev_token = self.prev_action_embed(prev_action).unsqueeze(1)  # [B, 1, D]
         patches = self.patch_embed(x)                                   # [B, 50, D]
-        action_token = self.action_token.expand(B, -1, -1)             # [B, 1, D]
+        mem = self.mem_token + h_prev.unsqueeze(1)                      # [B, 1, D]
 
-        x = torch.cat([prev_token, patches, action_token], dim=1)      # [B, 52, D]
+        x = torch.cat([patches, mem], dim=1)                            # [B, 51, D]
         x = self.pos_drop(x + self.pos_embed)
 
         causal_mask = self.causal_mask.to(x.device)
@@ -203,7 +206,8 @@ class GameTransformer(nn.Module):
             x, aux_loss = layer(x, memory=x, tgt_mask=causal_mask, memory_mask=causal_mask)
             aux_loss_total = aux_loss_total + aux_loss
 
-        action_logits = self.action_head(x[:, -1])
-        value = self.value_head(x[:, -1])
+        h_next = x[:, -1]
+        action_logits = self.action_head(h_next)
+        value = self.value_head(h_next)
         log_probs = torch.log_softmax(action_logits, dim=-1)
-        return log_probs, value, aux_loss_total
+        return log_probs, value, aux_loss_total, h_next

@@ -64,15 +64,14 @@ class PolicyNet():
 
     def print_network(self):
         x = torch.Tensor(1,2,20,10).to(self.device)
-        prev_action = torch.LongTensor([0]).to(self.device)
         print(self.net)
-        log_probs, value, _ = self.net(x, prev_action)
+        log_probs, value, _, _ = self.net(x)
         print("log_probs:", log_probs.size(), "value:", value.size())
         print("policy probs:", torch.exp(log_probs).size())
 
-    def policy(self, state_batch, prev_action):
+    def policy(self, state_batch, h_prev=None):
         """
-        输入: 一组游戏的当前状态 [B, 2, 20, 10], 上一步动作 [B]
+        输入: 一组游戏的当前状态 [B, 2, 20, 10], 循环记忆 [B, D]
         输出: 一组动作的概率
         """
         if torch.is_tensor(state_batch):
@@ -80,21 +79,19 @@ class PolicyNet():
         else:
             state_batch_tensor = torch.FloatTensor(state_batch).to(self.device)
 
-        if not torch.is_tensor(prev_action):
-            prev_action = torch.LongTensor(prev_action).to(self.device)
-        else:
-            prev_action = prev_action.to(self.device)
+        if h_prev is not None:
+            h_prev = torch.as_tensor(h_prev, dtype=torch.float32).to(self.device)
 
         self.net.eval()
         with torch.no_grad():
-            act_probs, _, _ = self.net.forward(state_batch_tensor, prev_action)
+            act_probs, _, _, _ = self.net.forward(state_batch_tensor, h_prev)
 
         act_probs = np.exp(act_probs.cpu().numpy())
         return act_probs
         
 
     # PPO 训练步骤（GAE advantage + 分位数价值）
-    def train_step_ppo(self, state_batch, log_probs_old, action_batch, prev_action_batch,
+    def train_step_ppo(self, state_batch, log_probs_old, action_batch, h_batch,
                         gae_advantage_batch, td_target_batch, lr,
                         clip_eps=0.2, beta=0.1, entropy_weight=0.01,
                         vf_coef=0.5, availables_batch=None):
@@ -128,15 +125,17 @@ class PolicyNet():
         log_probs_old_t = torch.log(probs_old)
 
         action_batch = torch.LongTensor(action_batch).to(self.device)
-        prev_action_batch = torch.LongTensor(prev_action_batch).to(self.device)
+        if torch.is_tensor(h_batch):
+            h_tensor = h_batch.float().to(self.device)
+        else:
+            h_tensor = torch.FloatTensor(np.asarray(h_batch)).to(self.device)
 
         # ── 参数校验 ─────────────────────────────────────────────
         assert state_batch.shape == (B, 2, 20, 10), f"state shape mismatch: {state_batch.shape}"
         assert not torch.isnan(state_batch).any(), "state_batch contains NaN"
         assert action_batch.min() >= 0 and action_batch.max() < self.output_size, \
             f"action out of [0,{self.output_size}): [{action_batch.min()},{action_batch.max()}]"
-        assert prev_action_batch.min() >= 0 and prev_action_batch.max() < self.output_size, \
-            f"prev_action out of [0,{self.output_size}): [{prev_action_batch.min()},{prev_action_batch.max()}]"
+        assert h_tensor.shape == (B, self.net.embed_dim), f"h shape mismatch: {h_tensor.shape}"
         assert log_probs_old_t.shape == (B, self.output_size), \
             f"log_probs_old shape mismatch: {log_probs_old_t.shape}"
 
@@ -147,7 +146,7 @@ class PolicyNet():
         td_target_tensor = torch.clamp(td_target_tensor, -10.0, 10.0)  # 防止极端值
 
         self.net.train()
-        log_probs, values, aux_loss = self.net(state_batch, prev_action_batch)
+        log_probs, values, aux_loss, _ = self.net(state_batch, h_tensor)
 
         # 概率处理：只 mask 无效动作，然后 renorm（不 clamp，保持原始分布）
         probs = torch.exp(log_probs)

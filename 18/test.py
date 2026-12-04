@@ -17,17 +17,16 @@ def play_one_game():
     policy_net = PolicyNet(GAME_WIDTH, GAME_HEIGHT, GAME_ACTIONS_NUM, model_file=mf)
 
     agent = Agent(isRandomNextPiece=True)
-    prev_action = 3  # KEY_NONE
+    h_prev = None  # 循环记忆，每局从空开始
 
     step = 0
     while not agent.terminal:
         state = np.array([agent.current_state()])
         state_tensor = torch.FloatTensor(state).to(policy_net.device)
-        prev_action_tensor = torch.LongTensor([prev_action]).to(policy_net.device)
 
         policy_net.net.eval()
         with torch.no_grad():
-            log_probs, values, _ = policy_net.net(state_tensor, prev_action_tensor)
+            log_probs, values, _, h_next = policy_net.net(state_tensor, h_prev)
         probs = np.exp(log_probs[0].cpu().numpy())
         v_val = values[0].cpu().numpy()  # [N_q] quantiles
         v_median = v_val[len(v_val)//2]
@@ -50,7 +49,7 @@ def play_one_game():
             # print('\n' * 50)  # 打印50个换行代替 clear
         print(f"=== Step {step} === Action: {ACTION_NAMES[action]} | Piece: {agent.fallpiece['shape']} (rot={agent.fallpiece['rotation']}, x={agent.fallpiece['x']}, y={agent.fallpiece['y']})")
         agent.print()
-        prev_action = action
+        h_prev = h_next
         print(f"Probs: {dict(zip(ACTION_NAMES.values(), [f'{p:.3f}' for p in probs]))}")
         print(f"Availables: {dict(zip(ACTION_NAMES.values(), [f'{int(a)}' for a in availables]))}")
         print(f"V(s) : {v_median:.3f} (quantiles: {v_val.round(3)})")

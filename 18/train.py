@@ -15,12 +15,13 @@ from status import read_train_state, save_train_state, set_train_value, train_fi
 # 定义游戏的动作
 GAME_ACTIONS_NUM = len(ACTIONS)
 GAME_WIDTH, GAME_HEIGHT = 10, 20
+H_DIM = 32  # 循环记忆维度，与 transformer.embed_dim 一致
 
 
 class PPODataset(torch.utils.data.Dataset):
     """PPO 数据集，每个 pkl 包含一局游戏的所有 step:
-    (state, ref_prob, log_prob, action, prev_action, r_step, is_terminal, availables, v_t)
-    load_data 后扩展为 9 元素: (state, ref_prob, log_prob, action, prev_action, r_step, is_terminal, availables, v_next)
+    (state, ref_prob, log_prob, action, h_in, r_step, is_terminal, availables, v_t)
+    load_data 后扩展为 9 元素: (state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed)
     """
     def __init__(self, data_dir, max_files, min_new_files, n_train_times=3):
         self.data_dir = data_dir
@@ -40,12 +41,12 @@ class PPODataset(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         fn, step_idx = self._flat_index[index]
-        state, ref_prob, log_prob, action, prev_action, gae_advantage, td_target, availables, landed = self.data[fn][step_idx]
+        state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed = self.data[fn][step_idx]
         return (torch.from_numpy(state).float(),
                 torch.from_numpy(ref_prob).float(),
                 torch.from_numpy(log_prob).float(),
                 torch.as_tensor(action).long(),
-                torch.as_tensor(prev_action).long(),
+                torch.from_numpy(h_in).float(),
                 torch.as_tensor(gae_advantage).float(),
                 torch.as_tensor(td_target).float(),
                 torch.from_numpy(availables).float(),
@@ -146,11 +147,14 @@ class PPODataset(torch.utils.data.Dataset):
                 td_targets = gae_advantages + v_t
                 td_targets = np.clip(td_targets, -1.0, 0.0)
 
-                # 扩展为 9 元素 tuple: (state, ref_prob, log_prob, action, prev_action, gae_advantage, td_target, availables, landed)
+                # 扩展为 9 元素 tuple: (state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed)
                 steps_out = []
                 for i, step in enumerate(steps):
+                    h_in = step.get("h_in")
+                    if h_in is None:
+                        h_in = np.zeros(H_DIM, dtype=np.float32)
                     steps_out.append((step["state"], step["ref_prob"], step["log_prob"],
-                                      step["action"], step["prev_action"],
+                                      step["action"], h_in,
                                       gae_advantages[i], td_targets[i], step["availables"], landed[i]))
 
                 self.data[fn] = steps_out
@@ -204,9 +208,9 @@ class PPOTrain():
 
     def policy_update(self, sample_data):
         """PPO 策略更新"""
-        state_batch, _ref_probs_batch, log_probs_old_batch, actions_batch, prev_actions_batch, gae_advantage_batch, td_target_batch, availables_batch, _landed_batch = sample_data
+        state_batch, _ref_probs_batch, log_probs_old_batch, actions_batch, h_batch, gae_advantage_batch, td_target_batch, availables_batch, _landed_batch = sample_data
         acc, kl, entropy, value_loss = self.policy_net.train_step_ppo(
-            state_batch, log_probs_old_batch, actions_batch, prev_actions_batch,
+            state_batch, log_probs_old_batch, actions_batch, h_batch,
             gae_advantage_batch, td_target_batch,
             self.learn_rate * self.lr_multiplier,
             clip_eps=self.ppo_clip_eps,
