@@ -71,14 +71,16 @@ class PPOSelfPlay():
 
             if i not in greedy_indices:
                 T = temperatures[i] if temperatures else 1.0
-                scaled = torch.exp(log_probs / T).cpu().numpy()
-                scaled = np.clip(scaled, a_min=0.01, a_max=0.95)
-                probs = scaled * availables.astype(np.float32)
+                probs = np.exp((log_probs / T).cpu().numpy())
+                probs = probs * availables.astype(np.float32)
                 probs_sum = probs.sum()
                 if probs_sum < 1e-10:
                     probs = availables.astype(np.float32)
                     probs_sum = probs.sum()
                 probs = probs / probs_sum
+                # 先归一化再 clamp：给有效动作留概率下限，同时保留探索上限
+                probs = np.clip(probs, a_min=0.01, a_max=0.95) * availables.astype(np.float32)
+                probs = probs / probs.sum()
                 action = np.random.choice(GAME_ACTIONS_NUM, p=probs)
             else:
                 probs = torch.exp(log_probs).cpu().numpy()
@@ -242,10 +244,10 @@ class PPOSelfPlay():
                     _last_model_mtime = mtime
 
             # 并行玩 16 局（game 0 贪婪测试，game 1-15 带温度探索）
-            # 温度以1.0为中心的正态分布，很窄的范围（0.8-1.2），避免极端值
+            # 温度以1.0为中心的正态分布，很窄的范围（0.9-1.1），避免极端值
             np.random.seed(42)  # 固定种子保证可复现
-            raw_temps = np.random.normal(loc=1.0, scale=0.15, size=15)
-            temperatures = [1.0] + np.clip(raw_temps, 0.8, 1.2).tolist()  # game 0 贪婪不用温度，随意赋值
+            raw_temps = np.random.normal(loc=1.0, scale=0.1, size=15)
+            temperatures = [1.0] + np.clip(raw_temps, 0.9, 1.1).tolist()  # game 0 贪婪不用温度，随意赋值
             agents, trajectories, step_results = self.play_games_parallel(
                 n_games=16, greedy_indices={0}, temperatures=temperatures
             )
