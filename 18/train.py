@@ -11,17 +11,19 @@ import numpy as np
 import torch
 
 from status import read_train_state, save_train_state, set_train_value, train_file
+from transformer import AUX_THRESHOLDS
 
 # 定义游戏的动作
 GAME_ACTIONS_NUM = len(ACTIONS)
 GAME_WIDTH, GAME_HEIGHT = 10, 20
-H_DIM = 32  # 循环记忆维度，与 transformer.embed_dim 一致
+H_SHAPE = (1, GAME_HEIGHT, GAME_WIDTH)  # 循环记忆形状 [1, 20, 10]
 
 
 class PPODataset(torch.utils.data.Dataset):
     """PPO 数据集，每个 pkl 包含一局游戏的所有 step:
     (state, ref_prob, log_prob, action, h_in, r_step, is_terminal, availables, v_t)
-    load_data 后扩展为 9 元素: (state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed)
+    load_data 后扩展为 10 元素: (state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed, aux_label)
+    aux_label: 消行间隔是否 <= AUX_THRESHOLDS 各阈值（ordinal 多阈值标签），旧数据无 removed 字段时为 -1（跳过监督）
     """
     def __init__(self, data_dir, max_files, min_new_files, n_train_times=3):
         self.data_dir = data_dir
@@ -41,7 +43,7 @@ class PPODataset(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         fn, step_idx = self._flat_index[index]
-        state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed = self.data[fn][step_idx]
+        state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed, aux_label = self.data[fn][step_idx]
         return (torch.from_numpy(state).float(),
                 torch.from_numpy(ref_prob).float(),
                 torch.from_numpy(log_prob).float(),
@@ -50,7 +52,8 @@ class PPODataset(torch.utils.data.Dataset):
                 torch.as_tensor(gae_advantage).float(),
                 torch.as_tensor(td_target).float(),
                 torch.from_numpy(availables).float(),
-                torch.as_tensor(landed).float())
+                torch.as_tensor(landed).float(),
+                torch.from_numpy(aux_label).float())
 
     def move_wait_files(self):
         """将 wait 目录的 pkl 全部移入 data 目录（清空 wait，防止堆积）
@@ -147,15 +150,44 @@ class PPODataset(torch.utils.data.Dataset):
                 td_targets = gae_advantages + v_t
                 td_targets = np.clip(td_targets, -1.0, 0.0)
 
-                # 扩展为 9 元素 tuple: (state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed)
+                # ── 消行间隔标签（ordinal 多阈值）──
+                # interval[t] = N(t) - L(t)：N 为 t 及之后首次消行步号，L 为 t 之前最近消行步号（无则 -1）
+                # 无后续消行（删失）时各阈值均记 0；旧数据无 removed 字段时标签记 -1 跳过监督
+                n_aux = len(AUX_THRESHOLDS)
+                if all("removed" in s for s in steps):
+                    cleared = [int(s["removed"] or 0) > 0 for s in steps]
+                    next_clear = [-1] * n_steps
+                    nxt = -1
+                    for t in range(n_steps - 1, -1, -1):
+                        if cleared[t]:
+                            nxt = t
+                        next_clear[t] = nxt
+                    aux_labels = []
+                    last_clear = -1
+                    for t in range(n_steps):
+                        N = next_clear[t]
+                        if N < 0:
+                            aux_labels.append(np.zeros(n_aux, dtype=np.float32))
+                        else:
+                            interval = N - last_clear
+                            aux_labels.append(np.array(
+                                [1.0 if interval <= th else 0.0 for th in AUX_THRESHOLDS],
+                                dtype=np.float32))
+                        if cleared[t]:
+                            last_clear = t
+                else:
+                    aux_labels = [np.full(n_aux, -1.0, dtype=np.float32) for _ in range(n_steps)]
+
+                # 扩展为 10 元素 tuple: (state, ref_prob, log_prob, action, h_in, gae_advantage, td_target, availables, landed, aux_label)
                 steps_out = []
                 for i, step in enumerate(steps):
                     h_in = step.get("h_in")
                     if h_in is None:
-                        h_in = np.zeros(H_DIM, dtype=np.float32)
+                        h_in = np.zeros(H_SHAPE, dtype=np.float32)
                     steps_out.append((step["state"], step["ref_prob"], step["log_prob"],
                                       step["action"], h_in,
-                                      gae_advantages[i], td_targets[i], step["availables"], landed[i]))
+                                      gae_advantages[i], td_targets[i], step["availables"], landed[i],
+                                      aux_labels[i]))
 
                 self.data[fn] = steps_out
                 if c == 0:
@@ -182,6 +214,17 @@ class PPODataset(torch.utils.data.Dataset):
         if len(gae_all) > 0:
             print(f"GAE raw: mean={self.gae_mean:.3f} std={self.gae_std:.3f} min={gae_all.min():.3f} max={gae_all.max():.3f}")
 
+        # 辅助标签分布：各阈值正样本率（-1 为无效/旧数据）
+        aux_all = np.array([step[9] for steps in self.data.values() for step in steps])
+        if len(aux_all) > 0:
+            valid = aux_all[:, 0] >= 0
+            if valid.any():
+                rates = aux_all[valid].mean(axis=0)
+                print(f"aux(clear interval) labels: valid={int(valid.sum())}/{len(aux_all)}, "
+                      f"pos_rate={[round(float(r), 3) for r in rates]}")
+            else:
+                print("aux(clear interval) labels: no valid labels (old data without removed)")
+
         self._flat_index = [(fn, i) for fn in self.file_list for i in range(len(self.data[fn]))]
 
         print(f"loaded {len(self._flat_index)} steps in {time.time() - start_time:.1f}s")
@@ -204,21 +247,24 @@ class PPOTrain():
         self.ppo_entropy_weight = 1     # 熵正则（初始值，会自适应调整）
         self.entropy_target = 1.0       # 目标 entropy（自适应控制目标）
         self.entropy_ema = 1.0          # entropy EMA（用于自适应控制）
+        self.aux_clear_coef = 0.05      # 消行间隔辅助损失系数
         self.n_epochs = 1               # 每轮训练只跑 1 个 epoch，训练次数由 min_new_files 控制
 
     def policy_update(self, sample_data):
         """PPO 策略更新"""
-        state_batch, _ref_probs_batch, log_probs_old_batch, actions_batch, h_batch, gae_advantage_batch, td_target_batch, availables_batch, _landed_batch = sample_data
-        acc, kl, entropy, value_loss = self.policy_net.train_step_ppo(
+        state_batch, _ref_probs_batch, log_probs_old_batch, actions_batch, h_batch, gae_advantage_batch, td_target_batch, availables_batch, _landed_batch, aux_label_batch = sample_data
+        acc, kl, entropy, value_loss, aux_ce = self.policy_net.train_step_ppo(
             state_batch, log_probs_old_batch, actions_batch, h_batch,
             gae_advantage_batch, td_target_batch,
             self.learn_rate * self.lr_multiplier,
             clip_eps=self.ppo_clip_eps,
             beta=self.ppo_beta,
             entropy_weight=self.ppo_entropy_weight,
-            availables_batch=availables_batch
+            availables_batch=availables_batch,
+            aux_label_batch=aux_label_batch,
+            aux_coef=self.aux_clear_coef
         )
-        return acc, kl, entropy, value_loss
+        return acc, kl, entropy, value_loss, aux_ce
 
     def run(self):
         """启动 PPO 训练"""
@@ -246,30 +292,32 @@ class PPOTrain():
             print(f"batch_size: {self.batch_size}, lr_multiplier: {self.lr_multiplier}, entropy_weight: {self.ppo_entropy_weight}, entropy_ema: {self.entropy_ema}, learn_rate: {self.learn_rate * self.lr_multiplier}")
 
             # 训练循环（n_epochs 个 epoch，保证每局被训练 n_epochs 次）
-            _sum_acc = _sum_kl = _sum_ent = _sum_vl = 0.0
+            _sum_acc = _sum_kl = _sum_ent = _sum_vl = _sum_aux = 0.0
             _num_batches = 0
             for epoch in range(self.n_epochs):
                 training_loader = torch.utils.data.DataLoader(
                     self.dataset, batch_size=self.batch_size, shuffle=True, num_workers=0
                 )
-                _epoch_acc = _epoch_kl = _epoch_ent = _epoch_vl = 0.0
+                _epoch_acc = _epoch_kl = _epoch_ent = _epoch_vl = _epoch_aux = 0.0
                 _epoch_batches = 0
                 for i, data in enumerate(training_loader):
-                    acc, kl, entropy, value_loss = self.policy_update(data)
+                    acc, kl, entropy, value_loss, aux_ce = self.policy_update(data)
                     _sum_acc += acc
                     _sum_kl += kl
                     _sum_ent += entropy
                     _sum_vl += value_loss
+                    _sum_aux += aux_ce
                     _num_batches += 1
                     _epoch_acc += acc
                     _epoch_kl += kl
                     _epoch_ent += entropy
                     _epoch_vl += value_loss
+                    _epoch_aux += aux_ce
                     _epoch_batches += 1
 
                     if i % 100 == 0:
                         print(f"Train {i} {self.batch_size*i/len(self.dataset)*100:.1f}%",
-                              f"acc:{acc:.4f} kl:{kl:.5f} ent:{entropy:.4f} vloss:{value_loss:.4f}",
+                              f"acc:{acc:.4f} kl:{kl:.5f} ent:{entropy:.4f} vloss:{value_loss:.4f} aux:{aux_ce:.4f}",
                               f"ent_w:{self.ppo_entropy_weight:.3f} ent_ema:{self.entropy_ema:.4f}")
 
                     # if epoch == 0 and i == 0:
@@ -279,9 +327,9 @@ class PPOTrain():
                     #     print("actions_batch:", actions_batch)
                     #     print("terminal:", _is_terminal)
 
-                    if math.isnan(kl) or math.isnan(acc) or math.isnan(entropy) or math.isnan(value_loss) or \
-                       math.isinf(kl) or math.isinf(acc) or math.isinf(entropy) or math.isinf(value_loss):
-                        msg = f"LOSS NaN/Inf | epoch {epoch+1} step {i}: acc={acc} kl={kl} entropy={entropy} vloss={value_loss}"
+                    if math.isnan(kl) or math.isnan(acc) or math.isnan(entropy) or math.isnan(value_loss) or math.isnan(aux_ce) or \
+                       math.isinf(kl) or math.isinf(acc) or math.isinf(entropy) or math.isinf(value_loss) or math.isinf(aux_ce):
+                        msg = f"LOSS NaN/Inf | epoch {epoch+1} step {i}: acc={acc} kl={kl} entropy={entropy} vloss={value_loss} aux={aux_ce}"
                         print(f"\n[ROLLBACK] {msg}")
                         log_nan(msg)
                         # 从最佳模型目录还原（找方块数最大的子目录）
@@ -305,11 +353,13 @@ class PPOTrain():
                 e_kl  = _epoch_kl  / max(_epoch_batches, 1)
                 e_ent = _epoch_ent / max(_epoch_batches, 1)
                 e_vl  = _epoch_vl  / max(_epoch_batches, 1)
-                print(f"epoch {epoch+1} done: acc={e_acc:.4f} kl={e_kl:.5f} entropy={e_ent:.4f} vloss={e_vl:.4f}")
+                e_aux = _epoch_aux / max(_epoch_batches, 1)
+                print(f"epoch {epoch+1} done: acc={e_acc:.4f} kl={e_kl:.5f} entropy={e_ent:.4f} vloss={e_vl:.4f} aux={e_aux:.4f}")
 
             avg_acc = _sum_acc / max(_num_batches, 1)
             avg_kl  = _sum_kl  / max(_num_batches, 1)
             avg_ent = _sum_ent / max(_num_batches, 1)
+            avg_aux = _sum_aux / max(_num_batches, 1)
 
             # 训练结束后才更新 entropy_weight，供下一轮 train 使用
             # 目标熵：target_entropy = -scale × ln(|A|)，离散空间类比
@@ -357,6 +407,7 @@ class PPOTrain():
             m["train_kl"]      = round(m.get("train_kl",      0) * (1 - alpha) + avg_kl  * alpha, 5)
             m["train_entropy"] = round(m.get("train_entropy", 0) * (1 - alpha) + avg_ent * alpha, 5)
             m["train_vloss"]   = round(m.get("train_vloss",   0) * (1 - alpha) + avg_vl  * alpha, 5)
+            m["train_aux_ce"]  = round(m.get("train_aux_ce",  0) * (1 - alpha) + avg_aux * alpha, 5)
             m["gae_mean"]      = round(self.dataset.gae_mean, 5)
             m["gae_std"]       = round(self.dataset.gae_std, 5)
             # lr_multiplier 调整使用 EMA 平滑后的 train_kl

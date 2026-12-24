@@ -2,6 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# 消行间隔（步）分桶阈值：interval <= T_k 记为正样本（ordinal 多阈值分类）
+AUX_THRESHOLDS = (4, 9, 19, 39)
+
 
 class PatchEmbed(nn.Module):
     def __init__(self, in_channels=2, embed_dim=64, patch_size=2):
@@ -131,11 +134,12 @@ class MoEDecoderLayer(nn.Module):
 
 class GameTransformer(nn.Module):
     """Decoder-only transformer for game action prediction with MoE.
-    Input:  state [B, 2, 20, 10], h_prev [B, D]（上一步的循环记忆，可省略）
-    Output: log_probs [B, num_actions], value [B, num_quantiles], aux_loss, h_next [B, D]
+    Input:  state [B, 2, 20, 10], h_prev [B, 1, 20, 10]（上一步的空间循环记忆，可省略）
+    Output: log_probs [B, num_actions], value [B, num_quantiles], aux_loss, h_next [B, 1, 20, 10]
 
-    Sequence: [50 state patches, mem_token + h_prev]
-    最后一位的输出同时是动作/价值头的输入和下一步的循环记忆 h
+    h_prev 作为第 3 通道与 state 拼接后一起送入 patch_embed，
+    序列为 [50 state patches, mem_token]，最后一位的输出是动作/价值头的输入，
+    patch 位的输出经投影还原为 20×10 的空间记忆 h_next 供下一步使用
     """
     def __init__(self, embed_dim=32, depth=2, num_heads=4, mlp_ratio=2.0,
                  patch_size=2, num_actions=5, in_channels=2, dropout=0.1,
@@ -144,8 +148,10 @@ class GameTransformer(nn.Module):
         self.embed_dim = embed_dim
         self.num_actions = num_actions
         self.depth = depth
+        self.patch_size = patch_size
 
-        self.patch_embed = PatchEmbed(in_channels, embed_dim, patch_size)
+        # in_channels 为 state 通道数，额外 +1 通道留给空间隐藏状态 h_prev
+        self.patch_embed = PatchEmbed(in_channels + 1, embed_dim, patch_size)
         num_patches = (20 // patch_size) * (10 // patch_size)
         seq_len = num_patches + 1  # patches + mem_token
 
@@ -163,6 +169,10 @@ class GameTransformer(nn.Module):
         self.action_head = nn.Linear(embed_dim, num_actions)
         self.num_quantiles = 4
         self.value_head = nn.Linear(embed_dim, self.num_quantiles)
+        # 每个 patch token 还原成 patch_size×patch_size 个像素，拼回 20×10 空间记忆
+        self.mem_head = nn.Linear(embed_dim, patch_size * patch_size)
+        # 辅助头：h_next 展平(20*10)后预测消行间隔是否 <= 各阈值
+        self.aux_head = nn.Linear(20 * 10, len(AUX_THRESHOLDS))
 
         self.causal_mask = nn.Transformer.generate_square_subsequent_mask(seq_len).to(torch.float32)
 
@@ -188,12 +198,14 @@ class GameTransformer(nn.Module):
     def forward(self, x, h_prev=None):
         B = x.shape[0]
         if h_prev is None:
-            h_prev = x.new_zeros(B, self.embed_dim)
+            h_prev = x.new_zeros(B, 1, x.shape[2], x.shape[3])
         else:
             h_prev = h_prev.to(dtype=x.dtype)
 
-        patches = self.patch_embed(x)                                   # [B, 50, D]
-        mem = self.mem_token + h_prev.unsqueeze(1)                      # [B, 1, D]
+        inp = torch.cat([x, h_prev], dim=1)                             # [B, 3, 20, 10]
+        ph, pw = inp.shape[2] // self.patch_size, inp.shape[3] // self.patch_size
+        patches = self.patch_embed(inp)                                 # [B, 50, D]
+        mem = self.mem_token.expand(B, -1, -1)                          # [B, 1, D]
 
         x = torch.cat([patches, mem], dim=1)                            # [B, 51, D]
         x = self.pos_drop(x + self.pos_embed)
@@ -206,8 +218,15 @@ class GameTransformer(nn.Module):
             x, aux_loss = layer(x, memory=x, tgt_mask=causal_mask, memory_mask=causal_mask)
             aux_loss_total = aux_loss_total + aux_loss
 
-        h_next = x[:, -1]
-        action_logits = self.action_head(h_next)
-        value = self.value_head(h_next)
+        mem_out = x[:, -1]
+        action_logits = self.action_head(mem_out)
+        value = self.value_head(mem_out)
         log_probs = torch.log_softmax(action_logits, dim=-1)
+
+        # patch 位输出还原为 [B, 1, 20, 10] 空间记忆，tanh 限制在 [-1, 1] 防止递推发散
+        h_next = self.mem_head(x[:, :-1])                               # [B, ph*pw, ps*ps]
+        h_next = h_next.view(B, ph, pw, self.patch_size, self.patch_size)
+        h_next = h_next.permute(0, 1, 3, 2, 4)
+        h_next = h_next.reshape(B, 1, ph * self.patch_size, pw * self.patch_size)
+        h_next = torch.tanh(h_next)
         return log_probs, value, aux_loss_total, h_next

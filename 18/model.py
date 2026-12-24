@@ -94,7 +94,8 @@ class PolicyNet():
     def train_step_ppo(self, state_batch, log_probs_old, action_batch, h_batch,
                         gae_advantage_batch, td_target_batch, lr,
                         clip_eps=0.2, beta=0.1, entropy_weight=0.01,
-                        vf_coef=0.5, availables_batch=None):
+                        vf_coef=0.5, availables_batch=None,
+                        aux_label_batch=None, aux_coef=0.05):
         """PPO + GAE 训练步骤（分位数价值头）
         - gae_advantage: 预计算的 GAE advantage（从后往前递推）
         - td_target: 预计算的 TD target（已限制范围 [-1, 0]）
@@ -135,7 +136,7 @@ class PolicyNet():
         assert not torch.isnan(state_batch).any(), "state_batch contains NaN"
         assert action_batch.min() >= 0 and action_batch.max() < self.output_size, \
             f"action out of [0,{self.output_size}): [{action_batch.min()},{action_batch.max()}]"
-        assert h_tensor.shape == (B, self.net.embed_dim), f"h shape mismatch: {h_tensor.shape}"
+        assert h_tensor.shape == (B, 1, 20, 10), f"h shape mismatch: {h_tensor.shape}"
         assert log_probs_old_t.shape == (B, self.output_size), \
             f"log_probs_old shape mismatch: {log_probs_old_t.shape}"
 
@@ -146,7 +147,7 @@ class PolicyNet():
         td_target_tensor = torch.clamp(td_target_tensor, -10.0, 10.0)  # 防止极端值
 
         self.net.train()
-        log_probs, values, aux_loss, _ = self.net(state_batch, h_tensor)
+        log_probs, values, aux_loss, h_next = self.net(state_batch, h_tensor)
 
         # 概率处理：只 mask 无效动作，然后 renorm（不 clamp，保持原始分布）
         probs = torch.exp(log_probs)
@@ -233,10 +234,22 @@ class PolicyNet():
         none_penalty_coef = 0.001
         none_penalty = probs[:, 3].mean()
 
+        # ── 消行间隔辅助损失（训练 h_next 生产端） ─────────────────
+        # 标签为 ordinal 多阈值 [B, K]，旧数据无 removed 时全为 -1 跳过
+        aux_ce = torch.tensor(0.0, device=self.device)
+        if aux_label_batch is not None:
+            aux_targets = torch.as_tensor(aux_label_batch, dtype=torch.float32, device=self.device)
+            valid = (aux_targets >= 0).all(dim=-1)
+            if valid.any():
+                aux_logits = self.net.aux_head(h_next.flatten(1))
+                aux_bce = F.binary_cross_entropy_with_logits(
+                    aux_logits, aux_targets.clamp(min=0.0), reduction='none')
+                aux_ce = aux_bce.mean(dim=-1)[valid].mean()
+
         # ── 总损失 ───────────────────────────────────────────────
         # MoE load balancing loss 系数
         aux_loss_coef = 0.01
-        loss = policy_loss + vf_coef * value_loss + beta * kl_div - entropy_weight * entropy + none_penalty_coef * none_penalty + aux_loss_coef * aux_loss
+        loss = policy_loss + vf_coef * value_loss + beta * kl_div - entropy_weight * entropy + none_penalty_coef * none_penalty + aux_loss_coef * aux_loss + aux_coef * aux_ce
 
         self.optimizer.zero_grad()
         loss.backward()
@@ -251,7 +264,7 @@ class PolicyNet():
                           if p.grad is not None and (torch.isnan(p.grad).any() or torch.isinf(p.grad).any())]
             # 详细的 NaN 诊断信息
             msg = (f"GRAD NaN | policy_loss={policy_loss.item():.6f} value_loss={value_loss.item():.6f} "
-                   f"kl_div={kl_div.item():.6f} entropy={entropy.item():.6f} loss={loss.item():.6f} | "
+                   f"kl_div={kl_div.item():.6f} entropy={entropy.item():.6f} aux_ce={aux_ce.item():.6f} loss={loss.item():.6f} | "
                    f"v_scalar=[{v_scalar.min().item():.4f}, {v_scalar.max().item():.4f}] "
                    f"spread=[{spread.min().item():.4f}, {spread.max().item():.4f}] | "
                    # 追踪 NaN 来源
@@ -266,7 +279,7 @@ class PolicyNet():
             print(f"\n[NaN GRAD] {msg}")
             log_nan(msg)
             self.optimizer.zero_grad()
-            return torch.tensor(0.0), torch.tensor(0.0), torch.tensor(0.0), torch.tensor(float('nan'))
+            return torch.tensor(0.0), torch.tensor(0.0), torch.tensor(0.0), torch.tensor(float('nan')), aux_ce.detach()
 
         self.optimizer.step()
 
@@ -274,7 +287,7 @@ class PolicyNet():
         predicted = torch.argmax(log_probs, dim=1)
         accuracy = (predicted == action_batch).float().mean()
 
-        return accuracy.item(), kl_div.item(), entropy.item(), value_loss.item()
+        return accuracy.item(), kl_div.item(), entropy.item(), value_loss.item(), float(aux_ce.detach())
 
     # 保存模型
     def save_model(self, model_file):

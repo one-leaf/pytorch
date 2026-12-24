@@ -32,7 +32,7 @@ class PPOSelfPlay():
         states = np.array([agents[i].current_state() for i in active_indices])
 
         states_tensor = torch.FloatTensor(states).to(device)
-        h_in = torch.zeros(len(active_indices), self.policy_net.net.embed_dim, device=device)
+        h_in = torch.zeros(len(active_indices), 1, GAME_HEIGHT, GAME_WIDTH, device=device)
         for j, i in enumerate(active_indices):
             if h_list[i] is not None:
                 h_in[j] = torch.from_numpy(h_list[i])
@@ -126,7 +126,7 @@ class PPOSelfPlay():
                 h_next = all_h_next[action_idx]
                 action_idx += 1
 
-                h_in = h_list[i] if h_list[i] is not None else np.zeros(all_h_next.shape[1], dtype=np.float32)
+                h_in = h_list[i] if h_list[i] is not None else np.zeros(all_h_next.shape[1:], dtype=np.float32)
                 trajectories[i].append({
                     "state": state,
                     "action": action,
@@ -337,6 +337,7 @@ class PPOSelfPlay():
                         "landed": landed_int,
                         "availables": step_data["availables"],
                         "v_t": step_data["v_t"],
+                        "removed": int(removed),
                     }
                     game_steps.append(step_dict)
 
